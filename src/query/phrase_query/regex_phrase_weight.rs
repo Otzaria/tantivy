@@ -193,6 +193,7 @@ where
     /// docs. For higher cardinality buckets this is irrelevant as they are in most blocks.
     ///
     /// Use Roaring Bitmaps for sparse terms. The full bitvec is main memory consumer currently.
+    #[inline(always)]
     pub(crate) fn get_union_from_term_infos(
         term_infos: &[TermInfo],
         reader: &SegmentReader,
@@ -236,6 +237,9 @@ where
         Self::get_bucketed_union_from_term_infos(term_infos, reader, inverted_index)
     }
 
+    // Preserve the original bucket construction's visibility to the phrase
+    // scorer optimizer; outlining this factory can inhibit cursor specialization.
+    #[inline(always)]
     fn get_bucketed_union_from_term_infos(
         term_infos: &[TermInfo],
         reader: &SegmentReader,
