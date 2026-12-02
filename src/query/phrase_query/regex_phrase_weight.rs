@@ -17,6 +17,28 @@ use crate::{DocId, DocSet, InvertedIndexReader, Score};
 
 type UnionType = SimpleUnion<Box<dyn Postings + 'static>>;
 
+// A short union can seek its cursors directly. Bound this linear scan so broad
+// regexes retain the bitset buckets and their sparse-postings memory guard.
+const STREAMING_UNION_MAX_TERMS: usize = 4;
+const DOMINANT_STREAMING_UNION_MAX_TERMS: usize = 8;
+
+/// Split only a bounded, skewed union. The largest cursor then estimates at
+/// least half the union's size, rather than underestimating a balanced union.
+fn dominant_streaming_term(term_infos: &[TermInfo]) -> Option<usize> {
+    if term_infos.len() <= STREAMING_UNION_MAX_TERMS
+        || term_infos.len() > DOMINANT_STREAMING_UNION_MAX_TERMS
+    {
+        return None;
+    }
+    let summed_doc_freq: u64 = term_infos.iter().map(|info| u64::from(info.doc_freq)).sum();
+    term_infos
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, info)| info.doc_freq)
+        .filter(|(_, info)| u64::from(info.doc_freq) * 2 >= summed_doc_freq)
+        .map(|(at, _)| at)
+}
+
 /// The `RegexPhraseWeight` is the weight associated to a regex phrase query.
 /// See RegexPhraseWeight::get_union_from_term_infos for some design decisions.
 pub struct RegexPhraseWeight<A = Regex> {
@@ -172,6 +194,49 @@ where
     ///
     /// Use Roaring Bitmaps for sparse terms. The full bitvec is main memory consumer currently.
     pub(crate) fn get_union_from_term_infos(
+        term_infos: &[TermInfo],
+        reader: &SegmentReader,
+        inverted_index: &InvertedIndexReader,
+    ) -> crate::Result<UnionType> {
+        if term_infos.len() <= STREAMING_UNION_MAX_TERMS {
+            // No full-postings pre-pass or five document bitsets for a few terms.
+            // Retain SimpleUnion's position deduplication (including repeated
+            // readings at one position), term frequencies and phrase scoring.
+            let postings = term_infos
+                .iter()
+                .map(|info| {
+                    inverted_index
+                        .read_postings_from_terminfo(info, IndexRecordOption::WithFreqsAndPositions)
+                        .map(|posting| Box::new(posting) as Box<dyn Postings>)
+                })
+                .collect::<std::io::Result<Vec<_>>>()?;
+            return Ok(SimpleUnion::build(postings));
+        }
+        if let Some(dominant_at) = dominant_streaming_term(term_infos) {
+            // Quoted spellings commonly add a few rare terms to a very
+            // frequent literal. Stream the dominant term, but keep a bucket
+            // for the others rather than scanning 5..8 cursors per document.
+            let direct = inverted_index.read_postings_from_terminfo(
+                &term_infos[dominant_at],
+                IndexRecordOption::WithFreqsAndPositions,
+            )?;
+            let others: Vec<_> = term_infos
+                .iter()
+                .enumerate()
+                .filter(|(at, _)| *at != dominant_at)
+                .map(|(_, info)| info.clone())
+                .collect();
+            let remainder =
+                Self::get_bucketed_union_from_term_infos(&others, reader, inverted_index)?;
+            return Ok(SimpleUnion::build(vec![
+                Box::new(direct) as Box<dyn Postings>,
+                Box::new(remainder),
+            ]));
+        }
+        Self::get_bucketed_union_from_term_infos(term_infos, reader, inverted_index)
+    }
+
+    fn get_bucketed_union_from_term_infos(
         term_infos: &[TermInfo],
         reader: &SegmentReader,
         inverted_index: &InvertedIndexReader,
@@ -337,6 +402,234 @@ mod tests {
     use crate::docset::TERMINATED;
     use crate::query::{wildcard_query_to_regex_str, EnableScoring, RegexPhraseQuery};
     use crate::DocSet;
+
+    #[test]
+    fn dominant_streaming_term_respects_size_skew_tie_and_overflow_boundaries() {
+        use super::{dominant_streaming_term, TermInfo};
+        let pick = |freqs: &[u32]| {
+            dominant_streaming_term(
+                &freqs
+                    .iter()
+                    .map(|&doc_freq| TermInfo {
+                        doc_freq,
+                        ..TermInfo::default()
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(pick(&[10, 1, 1, 1]), None); // the direct <=4 path owns these
+        assert_eq!(pick(&[1; 5]), None);
+        assert_eq!(pick(&[1; 8]), None);
+        assert_eq!(pick(&[10, 1, 1, 1, 1]), Some(0));
+        assert_eq!(pick(&[4, 1, 1, 1, 1]), Some(0)); // exact dominance tie
+        assert_eq!(pick(&[1, 1, 4, 1, 1]), Some(2));
+        assert_eq!(pick(&[8, 1, 1, 1, 1, 1, 1, 1]), Some(0));
+        assert_eq!(pick(&[7, 1, 1, 1, 1, 1, 1, 1]), Some(0));
+        assert_eq!(pick(&[100, 1, 1, 1, 1, 1, 1, 1, 1]), None);
+        assert_eq!(pick(&[u32::MAX; 8]), None);
+        assert_eq!(pick(&[u32::MAX, 1, 1, 1, 1]), Some(0));
+    }
+
+    /// Duplicate readings share their position, and must count as one phrase.
+    fn small_union_fixture(documents: usize) -> crate::Result<crate::Index> {
+        use crate::schema::{Schema, TEXT};
+        use crate::tokenizer::{PreTokenizedString, Token};
+        use crate::TantivyDocument;
+        let mut schema = Schema::builder();
+        let field = schema.add_text_field("text", TEXT);
+        let index = crate::Index::create_in_ram(schema.build());
+        let mut writer = index.writer_for_tests()?;
+        for doc in 0..documents {
+            let mut document = TantivyDocument::default();
+            if doc % 4 == 0 {
+                document.add_text(field, "j");
+            } else {
+                let tokens = [
+                    ("a", 0),
+                    ("a", 0),
+                    ("b", 1),
+                    ("b", 1),
+                    ("a", 2),
+                    ("c", 3),
+                    ("d", 4),
+                    ("e", 5),
+                    ("f", 6),
+                    ("g", 7),
+                    ("h", 8),
+                    ("i", 9),
+                ]
+                .into_iter()
+                .map(|(text, position)| Token {
+                    text: text.into(),
+                    position,
+                    offset_from: position * 2,
+                    offset_to: position * 2 + 1,
+                    ..Token::default()
+                })
+                .collect();
+                document.add_pre_tokenized_text(
+                    field,
+                    PreTokenizedString {
+                        text: "a b a c d e f g h i".into(),
+                        tokens,
+                    },
+                );
+            }
+            if doc % 32 == 1 {
+                document.add_text(field, "s0 s1 s2 s3 s4 s5 s6");
+            }
+            writer.add_document(document)?;
+        }
+        writer.commit()?;
+        Ok(index)
+    }
+
+    #[test]
+    fn small_unions_keep_bucketed_frequency_positions_and_seeks() -> crate::Result<()> {
+        use super::RegexPhraseWeight;
+        use crate::postings::Postings;
+        use crate::Term;
+        // Exercise the old sparse LoadedPostings path and dense SegmentPostings path.
+        for documents in [16, 256] {
+            let index = small_union_fixture(documents)?;
+            let field = index.schema().get_field("text")?;
+            let reader: crate::IndexReader = index.reader()?;
+            let searcher = reader.searcher();
+            for segment in searcher.segment_readers() {
+                let inverted = segment.inverted_index(field)?;
+                for words in [
+                    vec!["a"],
+                    vec!["a", "j"],
+                    vec!["a", "b", "c", "j"],
+                    vec!["a", "b", "c", "d", "e", "f", "g", "j"],
+                    vec!["a", "b", "c", "d", "e", "f", "g", "h", "j"],
+                    vec!["a", "b", "c", "d", "j"],
+                    vec!["a", "s0", "s1", "s2", "s3"],
+                    vec!["a", "s0", "s1", "s2", "s3", "s4", "s5", "s6"],
+                ] {
+                    let term_count = words.len();
+                    let infos = words
+                        .iter()
+                        .map(|word| {
+                            inverted
+                                .get_term_info(&Term::from_field_text(field, word))
+                                .map(Option::unwrap)
+                        })
+                        .collect::<std::io::Result<Vec<_>>>()?;
+                    for seek in [false, true] {
+                        let mut direct =
+                            RegexPhraseWeight::<tantivy_fst::Regex>::get_union_from_term_infos(
+                                &infos, segment, &inverted,
+                            )?;
+                        let mut reference = RegexPhraseWeight::<tantivy_fst::Regex>::get_bucketed_union_from_term_infos(&infos, segment, &inverted)?;
+                        // Streaming unions estimate by the largest child; buckets
+                        // know the exact union cardinality. Both remain useful hints.
+                        assert!(direct.size_hint() <= reference.size_hint());
+                        if term_count == 1 {
+                            assert_eq!(direct.size_hint(), reference.size_hint());
+                        }
+                        loop {
+                            assert_eq!(direct.doc(), reference.doc());
+                            if direct.doc() == TERMINATED {
+                                break;
+                            }
+                            assert_eq!(direct.term_freq(), reference.term_freq());
+                            let (mut left, mut right) = (Vec::new(), Vec::new());
+                            direct.positions_with_offset(7, &mut left);
+                            reference.positions_with_offset(7, &mut right);
+                            assert_eq!(left, right);
+                            assert!(left.windows(2).all(|w| w[0] < w[1]));
+                            if term_count == 1 {
+                                assert_eq!(left, [7, 9]);
+                            }
+                            let at = direct.doc();
+                            if seek {
+                                assert_eq!(direct.seek(at), reference.seek(at));
+                                assert_eq!(
+                                    direct.seek(at.saturating_add(3)),
+                                    reference.seek(at.saturating_add(3))
+                                );
+                            } else {
+                                assert_eq!(direct.advance(), reference.advance());
+                            }
+                        }
+                        assert_eq!(direct.seek(TERMINATED), reference.seek(TERMINATED));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn small_union_phrase_scores_match_bucketed_path_with_repeated_readings_and_alternatives(
+    ) -> crate::Result<()> {
+        use super::super::PhraseScorer;
+        use super::{match_term_infos_within_budget, RegexPhraseWeight};
+        use crate::query::{EnableScoring, RegexPhraseQuery, Scorer};
+        for documents in [16, 256] {
+            let index = small_union_fixture(documents)?;
+            let field = index.schema().get_field("text")?;
+            let reader: crate::IndexReader = index.reader()?;
+            let searcher = reader.searcher();
+            for patterns in [
+                vec!["a", "b"],
+                vec!["a", "b|c"],
+                vec!["a", "b", "a"],
+                vec!["missing", "b"],
+                vec!["a|b|c|d", "e|f|g|h"],
+                vec!["a|b|c|d|e|f|g|h", "i|j"],
+                vec!["a|b|c|d|e|f|g|h|i", "j"],
+                vec!["a|s0|s1|s2|s3|s4|s5|s6", "b"],
+            ] {
+                let query = RegexPhraseQuery::new(
+                    field,
+                    patterns.into_iter().map(str::to_string).collect(),
+                );
+                let weight =
+                    query.regex_phrase_weight(EnableScoring::enabled_from_searcher(&searcher))?;
+                for segment in searcher.segment_readers() {
+                    let inverted = segment.inverted_index(field)?;
+                    let mut terms = 0;
+                    let mut old_postings = Vec::new();
+                    for (offset, automaton) in &weight.phrase_terms {
+                        let infos = match_term_infos_within_budget(
+                            inverted.terms(),
+                            automaton.as_ref(),
+                            &mut terms,
+                            weight.max_expansions,
+                        )?;
+                        old_postings.push((*offset, RegexPhraseWeight::<tantivy_fst::Regex>::get_bucketed_union_from_term_infos(&infos, segment, &inverted)?));
+                    }
+                    let mut reference = PhraseScorer::new(
+                        old_postings,
+                        weight
+                            .similarity_weight_opt
+                            .as_ref()
+                            .map(|w| w.boost_by(1.5)),
+                        weight.fieldnorm_reader(segment)?,
+                        weight.slop,
+                    );
+                    let direct = weight.phrase_scorer(segment, 1.5)?;
+                    let Some(mut direct) = direct else {
+                        assert_eq!(reference.doc(), TERMINATED);
+                        continue;
+                    };
+                    loop {
+                        assert_eq!(direct.doc(), reference.doc());
+                        if direct.doc() == TERMINATED {
+                            break;
+                        }
+                        assert_eq!(direct.phrase_count(), reference.phrase_count());
+                        assert_eq!(direct.score(), reference.score());
+                        direct.advance();
+                        reference.advance();
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(50))]
