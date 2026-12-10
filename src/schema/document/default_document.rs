@@ -69,6 +69,23 @@ impl CompactDoc {
         self.field_values.len()
     }
 
+    /// Returns the serialized data of the document, read-only.
+    ///
+    /// The `&str` values returned by this document point into this buffer.
+    pub fn node_data(&self) -> &[u8] {
+        &self.node_data
+    }
+
+    /// Returns the bytes reserved for the serialized data of the document.
+    pub fn node_data_capacity(&self) -> usize {
+        self.node_data.capacity()
+    }
+
+    /// Consumes the document and returns its serialized data buffer.
+    pub fn into_node_data(self) -> Vec<u8> {
+        self.node_data
+    }
+
     /// Adding a facet to the document.
     pub fn add_facet<F>(&mut self, field: Field, path: F)
     where Facet: From<F> {
@@ -758,6 +775,20 @@ mod tests {
         let schema = schema_builder.build();
         let _val = doc.get_first(text_field).unwrap();
         let _json = doc.to_named_doc(&schema);
+    }
+
+    #[test]
+    fn test_node_data_holds_str_values() {
+        let mut schema_builder = Schema::builder();
+        let text_field = schema_builder.add_text_field("title", STORED);
+        let mut doc = TantivyDocument::with_capacity(64);
+        doc.add_text(text_field, "My title");
+        assert_eq!(doc.node_data_capacity(), 64);
+        let value = doc.get_first(text_field).unwrap().as_str().unwrap();
+        let start = value.as_ptr() as usize - doc.node_data().as_ptr() as usize;
+        let range = start..start + value.len();
+        assert_eq!(&doc.node_data()[range.clone()], b"My title");
+        assert_eq!(&doc.into_node_data()[range], b"My title");
     }
 
     #[test]
